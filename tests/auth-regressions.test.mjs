@@ -151,6 +151,23 @@ test('a detached selected target fails promptly while the browser connection rem
     ['BROWSER_DISCONNECTED', 'BROWSER_PAGE_CLOSED'].includes(error.code));
 });
 
+test('disconnect closes only the Chrome instance launched by the login helper', async () => {
+  for (const [owned, expectedCall] of [
+    [true, ['Browser.close']],
+    [false, ['Target.detachFromTarget', {sessionId: 'selected-session'}]],
+  ]) {
+    const calls = [];
+    const cdp = {
+      listeners: new Set(),
+      send: async (...call) => { calls.push(call); },
+      close: () => { calls.push(['close connection']); },
+    };
+    await new AuthBrowser(cdp, 'selected-session', 'selected-target', owned).disconnect();
+    assert.deepEqual(calls, [expectedCall, ['close connection']]);
+    assert.equal(cdp.listeners.size, 0);
+  }
+});
+
 for (const origin of ['https://www.avito.ru', 'https://elsewhere.invalid']) {
   test(`an old video observation cannot click a non-auth Continue button at ${origin}`, () => {
     let clicked = false;
