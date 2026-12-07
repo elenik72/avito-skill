@@ -75,12 +75,39 @@ export async function launchChrome(stateDir, {browserPath, noSandbox = false} = 
     return cdp;
   } catch {
     cdp.close();
-    throw new AvitoError('CHROME_START_FAILED');
+    throw new AvitoError('CHROME_START_FAILED', {
+      remediation: 'Если прежнее окно Chrome с этим профилем ещё открыто, закройте его и повторите вход с тем же каталогом состояния (--state-dir). Не удаляйте профиль.',
+    });
   }
 }
+export function isAvitoLinkContext(context) {
+  return context?.auxData?.isDefault === true && typeof context.origin === 'string'
+    && /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*avito\.ru$/.test(context.origin);
+}
+
 export class AuthBrowser {
   static async open(stateDir,options={}){const cdp=options.cdpURL?await CDP.connect(options.cdpURL):await launchChrome(stateDir,options);try{let target;if(options.pageId){target=(await cdp.send('Target.getTargets')).targetInfos.find(t=>t.targetId===options.pageId&&t.type==='page');if(!target)throw new AvitoError('BROWSER_PAGE_NOT_FOUND');const u=new URL(target.url);if(u.origin!=='https://www.avito.ru')throw new AvitoError('AVITO_PAGE_REQUIRED');}else if(options.cdpURL)throw new AvitoError('BROWSER_PAGE_REQUIRED',{remediation:'Explicit attachment requires --page-id; do not attach an arbitrary tab.'});else{const pages=(await cdp.send('Target.getTargets')).targetInfos.filter(t=>t.type==='page'&&t.url.startsWith('https://www.avito.ru/'));target=pages[0];if(!target){const t=await cdp.send('Target.createTarget',{url:'https://www.avito.ru/'});target={targetId:t.targetId};}}const {sessionId}=await cdp.send('Target.attachToTarget',{targetId:target.targetId,flatten:true});const browser=new AuthBrowser(cdp,sessionId,target.targetId,!options.cdpURL);browser.browserContextId=target.browserContextId;await cdp.send('Page.enable',{},sessionId);await cdp.send('Runtime.enable',{},sessionId);return browser;}catch(e){cdp.close();throw e;}}
-  constructor(cdp,sessionId,targetId,owned){Object.assign(this,{cdp,sessionId,targetId,owned});this.contexts=new Map();this.lastCopy=null;this.listener=d=>{if(d.method==='Target.detachedFromTarget'&&d.params?.sessionId===this.sessionId)this.disconnected=true;if(d.method==='Target.targetDestroyed'&&d.params?.targetId===this.targetId)this.disconnected=true;if(d.sessionId!==this.sessionId)return;if(d.method==='Runtime.executionContextCreated')this.contexts.set(d.params.context.id,d.params.context);if(d.method==='Runtime.executionContextDestroyed')this.contexts.delete(d.params.executionContextId);if(d.method==='Runtime.executionContextsCleared')this.contexts.clear();if(d.method==='Runtime.bindingCalled'&&d.params.name==='__avitoAuthLink'){try{const v=JSON.parse(d.params.payload);if(typeof v.url==='string')this.lastCopy=v.url;}catch{}}};cdp.listeners.add(this.listener);}
+  constructor(cdp, sessionId, targetId, owned) {
+    Object.assign(this, {cdp, sessionId, targetId, owned});
+    this.contexts = new Map();
+    this.lastCopy = null;
+    this.listener = ({method, params, sessionId: eventSessionId}) => {
+      if (method === 'Target.detachedFromTarget' && params?.sessionId === this.sessionId) this.disconnected = true;
+      if (method === 'Target.targetDestroyed' && params?.targetId === this.targetId) this.disconnected = true;
+      if (eventSessionId !== this.sessionId) return;
+      if (method === 'Runtime.executionContextCreated') this.contexts.set(params.context.id, params.context);
+      if (method === 'Runtime.executionContextDestroyed') this.contexts.delete(params.executionContextId);
+      if (method === 'Runtime.executionContextsCleared') this.contexts.clear();
+      if (method !== 'Runtime.bindingCalled' || params?.name !== '__avitoAuthLink') return;
+      // Use Chrome's context metadata, not anything asserted by the page payload.
+      if (!isAvitoLinkContext(this.contexts.get(params.executionContextId))) return;
+      try {
+        const {url} = JSON.parse(params.payload);
+        if (typeof url === 'string') this.lastCopy = url;
+      } catch {}
+    };
+    cdp.listeners.add(this.listener);
+  }
   async evaluate(fn,args=[],contextId){if(this.disconnected)throw new AvitoError('BROWSER_DISCONNECTED');const d=await this.cdp.send('Runtime.evaluate',{expression:`(${fn.toString()})(...${JSON.stringify(args)})`,returnByValue:true,awaitPromise:true,userGesture:false,...contextId?{contextId}:{}},this.sessionId);if(d.exceptionDetails)throw new AvitoError('BROWSER_OBSERVATION_FAILED');return d.result?.value;}
   async identity(){return this.evaluate(async()=>{if(location.origin!=='https://www.avito.ru')return {status:0,profiles:[]};try{const r=await fetch('/web/1/profiles/list?limit=3&withEntities=true',{credentials:'include',redirect:'error'});if(r.status!==200)return {status:r.status,profiles:[]};const d=await r.json();return {status:r.status,profiles:(d.result?.profiles??[]).map(p=>({id:String(p.profileId),name:p.name,is_current:p.isCurrent===true})),count:d.result?.count};}catch{return {status:0,profiles:[]};}});}
   async cookies(){const urls=['https://www.avito.ru/','https://www.avito.ru/web/1/profiles/list','https://www.avito.ru/web/2/','https://www.avito.ru/web/3/','https://www.avito.ru/web/4/','https://www.avito.ru/item-add/load/v2','https://www.avito.ru/item-edit/load/v2','https://www.avito.ru/js/v2/geo/position'];const d=await this.cdp.send('Network.getCookies',{urls},this.sessionId);return d.cookies.filter(c=>{const host=String(c.domain||'').replace(/^\./,'');return host==='avito.ru'||host.endsWith('.avito.ru');});}
